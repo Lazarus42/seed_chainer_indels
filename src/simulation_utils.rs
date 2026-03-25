@@ -242,6 +242,19 @@ pub fn get_recoverability(
     )
 }
 
+pub fn get_exact_recoverability(
+    best_chain: &[(usize, usize)],
+    hom_path: &HashSet<(usize, usize)>,
+    k: usize,
+) -> f64 {
+    if hom_path.is_empty() {
+        return 0.0;
+    }
+    let align_c = get_align_c(best_chain, k);
+    let recovered = align_c.intersection(hom_path).count();
+    recovered as f64 / hom_path.len() as f64
+}
+
 pub fn check_context_dependent_mutation(
     seeds_orig: &FxHashMap<&[u8], FxHashSet<usize>>,
     seeds_mut: &FxHashMap<&[u8], FxHashSet<usize>>,
