@@ -6,6 +6,7 @@ edition = "2018"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+anyhow = "1"
 rand = "0.8.3"
 bio = "*"
 fxhash = "*"
@@ -13,14 +14,11 @@ rayon = "*"
 clap = "2.3"
 statistical = "*"
 rand_distr = "0.4"
+flate2 = "1"
 
 [[bin]]
-name = "main_from_file"
-path = "src/main_from_file.rs"
-
-[[bin]]
-name = "main_exact"
-path = "src/main_exact.rs"
+name = "main_with_indelible"
+path = "src/main_with_indelible.rs"
 
 
 [profile.release]

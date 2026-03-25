@@ -1,5 +1,6 @@
 use crate::avl_tree::SearchTree;
 use basic_seed_chainer::avl_tree;
+use basic_seed_chainer::indelible_utils;
 use basic_seed_chainer::seeding_methods;
 use basic_seed_chainer::simulation_utils;
 use bio::alignment::pairwise::*;
@@ -14,7 +15,7 @@ use std::collections::HashSet;
 
 use std::fs::{metadata, read_to_string, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use rand::Rng;
 
 fn append_result_csv<P: AsRef<Path>>(
@@ -167,12 +168,30 @@ fn main() {
                 .required(true)
                 .help("Path to a plain DNA sequence file to use for S"),
         )
+        .arg(
+            Arg::with_name("use_indelible")
+                .long("use-indelible")
+                .help("Use INDELible instead of the internal mutator for substring mode"),
+        )
+        .arg(
+            Arg::with_name("indelible_bin")
+                .long("indelible-bin")
+                .takes_value(true)
+                .help("Path to the INDELible binary (defaults to tmp/indelible_probe/indelible_src/indelible)"),
+        )
+        .arg(
+            Arg::with_name("indelible_work_dir")
+                .long("indelible-work-dir")
+                .takes_value(true)
+                .help("Base directory for INDELible scratch runs (default tmp/indelible_runtime)"),
+        )
         .get_matches();
     let print_all_debug = false;
     let use_minimizers = matches.is_present("minimizer");
     let use_wfa = matches.is_present("wfa");
     let sketch = matches.is_present("sketch");
     let m_is_substring = matches.is_present("substring");
+    let use_indelible = matches.is_present("use_indelible");
     let num_iters = matches
         .value_of("num_iter")
         .unwrap()
@@ -191,6 +210,26 @@ fn main() {
     let sequence_file = matches.value_of("sequence_file").unwrap();
     let full_sequence =
         read_sequence_from_file(sequence_file).expect("Failed to read sequence file");
+    if use_indelible && !m_is_substring {
+        panic!("--use-indelible is only supported together with --substring");
+    }
+    let default_indelible_bin =
+        PathBuf::from("tmp/indelible_probe/indelible_src/indelible");
+    let indelible_bin = PathBuf::from(
+        matches
+            .value_of("indelible_bin")
+            .unwrap_or(default_indelible_bin.to_str().unwrap()),
+    );
+    let indelible_work_dir = PathBuf::from(
+        matches
+            .value_of("indelible_work_dir")
+            .unwrap_or("tmp/indelible_runtime"),
+    );
+    let indelible_config = if use_indelible {
+        Some(indelible_utils::IndelibleConfig::fixed_substring_experiment())
+    } else {
+        None
+    };
     let th = matches.value_of("theta").unwrap().parse::<f64>().unwrap();
     let thetas = vec![th];
     rayon::ThreadPoolBuilder::new()
@@ -235,7 +274,15 @@ fn main() {
                 )
             });
             let s = full_sequence[s_start..s_start + n].to_vec();
-            let mut s_seeds = seeding_methods::open_sync_seeds(&s, k, v, t).0;
+            let s_seeds = if m_is_substring && !use_indelible {
+                Some(if !use_minimizers {
+                    seeding_methods::open_sync_seeds(&s, k, v, t).0
+                } else {
+                    seeding_methods::minimizer_seeds(&s, window, k).0
+                })
+            } else {
+                None
+            };
             let zeta_inter = 3. / (1. - 2. * alpha) * 50. / 8.
                 * (n as f64).log(4.)
                 * (n as f64).ln()
@@ -273,26 +320,57 @@ fn main() {
             (0..num_iters)
                 .collect::<Vec<usize>>()
                 .into_par_iter()
-                .for_each(|_l| {
+                .for_each(|iter_idx| {
                     let s_repro;
                     if !m_is_substring {
                         s_repro = simulation_utils::gen_rand_string(n);
                     } else {
                         s_repro = simulation_utils::gen_rand_string(2 * k);
                     }
+                    let mut source_sequence: Vec<u8> = Vec::new();
+                    let mut source_offset = start_ind;
                     let mut s_p;
                     let mut hom_path;
                     if m_is_substring {
-                        let result = simulation_utils::gen_mutated_string(
-                            &s[start_ind..start_ind + m],
-                            start_ind,
-                            theta,
-                            gamma
-                        );
-                        s_p = result.0;
-                        hom_path = result.1;
+                        if use_indelible {
+                            let base_config = indelible_config.clone().unwrap();
+                            let run_seed = indelible_utils::derive_indelible_seed(
+                                base_config.random_seed,
+                                k,
+                                iter_idx,
+                            );
+                            let run_config = base_config.with_random_seed(run_seed);
+                            source_sequence = s[start_ind..start_ind + m].to_vec();
+                            let result = indelible_utils::gen_mutated_string_indelible_from_sequence(
+                                0,
+                                &source_sequence,
+                                &indelible_bin,
+                                &indelible_work_dir,
+                                &run_config,
+                            )
+                            .unwrap_or_else(|err| {
+                                panic!(
+                                    "INDELible mutation failed for k={}, iter={}: {:#}",
+                                    k, iter_idx, err
+                                )
+                            });
+                            source_sequence = result.0;
+                            s_p = result.1;
+                            hom_path = result.2;
+                            source_offset = 0;
+                        } else {
+                            source_sequence = s[start_ind..start_ind + m].to_vec();
+                            let result = simulation_utils::gen_mutated_string(
+                                &source_sequence,
+                                start_ind,
+                                theta,
+                                gamma
+                            );
+                            s_p = result.0;
+                            hom_path = result.1;
+                        }
                         let mut s_p_len = s_p_avg.lock().unwrap();
-                        *s_p_len += (s_p.len() as f64)
+                        *s_p_len += s_p.len() as f64
                     } else {
                         let result = simulation_utils::gen_mutated_string(
                             &s_repro[start_ind..start_ind + m],
@@ -309,12 +387,23 @@ fn main() {
                     let now = Instant::now();
                     let s_repro_seeds;
                     let sp_seeds;
+                    let source_seed_map;
                     if !use_minimizers {
                         s_repro_seeds = seeding_methods::open_sync_seeds(&s_repro, k, v, t).0;
                         sp_seeds = seeding_methods::open_sync_seeds(&s_p, k, v, t).0;
+                        source_seed_map = if m_is_substring && use_indelible {
+                            Some(seeding_methods::open_sync_seeds(&source_sequence, k, v, t).0)
+                        } else {
+                            None
+                        };
                     } else {
                         s_repro_seeds = seeding_methods::minimizer_seeds(&s_repro, window, k).0;
                         sp_seeds = seeding_methods::minimizer_seeds(&s_p, window, k).0;
+                        source_seed_map = if m_is_substring && use_indelible {
+                            Some(seeding_methods::minimizer_seeds(&source_sequence, window, k).0)
+                        } else {
+                            None
+                        };
                     }
                     if print_all_debug {
                         println!("Seeding time {}", now.elapsed().as_secs_f32());
@@ -323,13 +412,18 @@ fn main() {
                     let mut anchors = vec![];
                     anchors.reserve(n);
 
-                    // FOR THE PURPOSES OF CALCULATING N_H VS EN_H -- WE DONT ACTUALLY NEED THE CHAIN
+                    // For the N_H vs E[N_H] calculation, only the score matters here.
 
                     let now = Instant::now();
                     if m_is_substring {
+                        let substring_source_seeds = if use_indelible {
+                            source_seed_map.as_ref().unwrap()
+                        } else {
+                            s_seeds.as_ref().unwrap()
+                        };
                         for (kmer2, poses2) in sp_seeds.iter() {
-                            if s_seeds.contains_key(kmer2) {
-                                let poses1 = &s_seeds[kmer2];
+                            if substring_source_seeds.contains_key(kmer2) {
+                                let poses1 = &substring_source_seeds[kmer2];
                                 for pos1 in poses1 {
                                     for pos2 in poses2 {
                                         anchors.push((*pos1, *pos2));
@@ -443,7 +537,7 @@ fn main() {
                     if best_chain.len() > 1 {
                         let range = best_chain[0].1 - best_chain[best_chain.len() - 1].1;
                         for anchors in best_chain.iter() {
-                            if anchors.0 != anchors.1 + start_ind {
+                            if anchors.0 != anchors.1 + source_offset {
                                 if break_start == false {
                                     break_start = true;
                                     break_a = cmp::min(anchors.0, anchors.1);
@@ -498,10 +592,18 @@ fn main() {
                     let score = |a: u8, b: u8| if a == b { 1i32 } else { -1i32 };
                     let now = Instant::now();
                     let mut aligner = Aligner::new(-5, -1, &score);
+                    let gap_source: &[u8] = if m_is_substring && use_indelible {
+                        &source_sequence
+                    } else {
+                        &s
+                    };
                     for gap in gap_intervals {
                         if !use_wfa {
                             let _alignment =
-                                aligner.global(&s[gap.0 .0..gap.0 .1], &s_p[gap.1 .0..gap.1 .1]);
+                                aligner.global(
+                                    &gap_source[gap.0 .0..gap.0 .1],
+                                    &s_p[gap.1 .0..gap.1 .1],
+                                );
                         } else {
                             //
                         }
